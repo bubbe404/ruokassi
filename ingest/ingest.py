@@ -33,11 +33,14 @@ from email import policy
 import parser as receipt_parser
 
 IMAP_HOST = 'imap.gmail.com'
-# Gmail matches whole words, not substrings: the real receipt subject is
-# "Tässä kuittisi …", and subject:kuitti does NOT match subject:kuittisi — so the
-# old query returned nothing and no receipt was ever ingested over IMAP. Match the
-# actual word (same query the working device-side ingestion uses).
-GM_QUERY = 'from:s-kaupat.fi subject:kuittisi'
+# Gmail matches whole words, not substrings, and S-kaupat uses BOTH words:
+#   "Tässä kuittisi, tilaukseesi tuli muutoksia"  (items were missing/changed)
+#   "Tilauksesi on nyt maksettu, tässä kuittisi!" (paid)
+#   "Tässä kuitti ostoksistasi"                   (plain receipt, nothing missing)
+# subject:kuittisi alone silently skipped every plain receipt (28.10. and 4.11.2026
+# were lost that way), so match either word. Non-itemised mails ("Tilauksesi,
+# nouto …", "… maksettu, kiitos!") contain neither and stay out.
+GM_QUERY = 'from:s-kaupat.fi {subject:kuitti subject:kuittisi}'
 
 
 def _find_all_mail(M):
