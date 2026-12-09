@@ -6,10 +6,16 @@ environment (GitHub Actions secret) and is never logged. All operations are
 idempotent per order so re-runs are safe.
 """
 import os
+import time
 import requests
 
 URL = os.environ.get('SUPABASE_URL', '').rstrip('/')
 KEY = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '')
+
+# Transient upstream failures worth retrying: gateway errors plus Cloudflare's
+# 52x range (Supabase sits behind Cloudflare). Waits between attempts, in seconds.
+RETRY_STATUS = {500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526}
+RETRY_BACKOFF_S = (2, 5, 15)
 
 
 # How the standing basket learns from a receipt: a product bought in at least
@@ -45,25 +51,48 @@ class Supa:
         self._product_cache = {}  # raw_name -> product_id
 
     # -- low level ---------------------------------------------------------
+    def _request(self, method, path, retry=True, **kw):
+        """One REST call, retried with backoff on transient failures: gateway /
+        Cloudflare 5xx (e.g. the 526 of 2026-12-09) and dropped connections.
+
+        Only idempotent calls retry (retry=False for plain inserts): a 5xx can
+        arrive after the write already landed, and re-sending a plain INSERT into
+        an identity-keyed table would duplicate rows. A non-retried failure still
+        aborts the run; the next scheduled run re-ingests the receipt cleanly."""
+        attempts = len(RETRY_BACKOFF_S) + 1 if retry else 1
+        for i in range(attempts):
+            last = i == attempts - 1
+            try:
+                r = self.s.request(method, f'{self.base}/{path}', **kw)
+            except (requests.ConnectionError, requests.Timeout) as e:
+                if last:
+                    raise
+                print(f'[supa] {method} {path.split("?")[0]}: {type(e).__name__}, '
+                      f'retrying in {RETRY_BACKOFF_S[i]}s')
+            else:
+                if r.status_code not in RETRY_STATUS or last:
+                    r.raise_for_status()
+                    return r
+                print(f'[supa] {method} {path.split("?")[0]}: HTTP {r.status_code}, '
+                      f'retrying in {RETRY_BACKOFF_S[i]}s')
+            time.sleep(RETRY_BACKOFF_S[i])
+
     def _get(self, path, params):
-        r = self.s.get(f'{self.base}/{path}', params=params, timeout=30)
-        r.raise_for_status()
-        return r.json()
+        return self._request('GET', path, params=params, timeout=30).json()
 
     def _post(self, path, rows, prefer='return=representation'):
-        r = self.s.post(f'{self.base}/{path}', json=rows,
-                        headers={'Prefer': prefer}, timeout=60)
-        r.raise_for_status()
+        # Upserts (resolution=...) and RPCs are safe to repeat; plain inserts are not.
+        idempotent = 'resolution=' in prefer or path.startswith('rpc/')
+        r = self._request('POST', path, retry=idempotent, json=rows,
+                          headers={'Prefer': prefer}, timeout=60)
         return r.json() if r.text else []
 
     def _delete(self, path, params):
-        r = self.s.delete(f'{self.base}/{path}', params=params, timeout=30)
-        r.raise_for_status()
+        self._request('DELETE', path, params=params, timeout=30)
 
     def _patch(self, path, params, row):
-        r = self.s.patch(f'{self.base}/{path}', params=params, json=row,
-                         headers={'Prefer': 'return=minimal'}, timeout=30)
-        r.raise_for_status()
+        self._request('PATCH', path, params=params, json=row,
+                      headers={'Prefer': 'return=minimal'}, timeout=30)
 
     # -- products (identity-first, learn-as-you-go) ------------------------
     def product_id(self, raw_name):
